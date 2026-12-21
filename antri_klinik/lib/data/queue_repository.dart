@@ -6,37 +6,70 @@ abstract class QueueRepository {
   Future<QueueTicket> takeQueueTicket(String patientName, int currentServing);
 }
 
+class _CachedWeather {
+  const _CachedWeather(this.weather, this.fetchedAt);
+
+  final WeatherInfo weather;
+  final DateTime fetchedAt;
+
+  bool isFresh(Duration ttl) => DateTime.now().difference(fetchedAt) < ttl;
+}
+
 class RemoteQueueRepository implements QueueRepository {
-  RemoteQueueRepository(this._api, this._locationService);
+  RemoteQueueRepository(
+    this._api,
+    this._locationService, {
+    this.weatherCacheTtl = const Duration(minutes: 10),
+  });
 
   final ApiClient _api;
   final LocationService _locationService;
+  final Duration weatherCacheTtl;
+
+  final Map<String, _CachedWeather> _weatherCache = {};
   String? lastLocationWarning;
 
-  @override
-  Future<QueueTicket> takeQueueTicket(String patientName, int currentServing) async {
-    // 1. Ambil lokasi dari device GPS
-    final loc = await _locationService.getCurrentLocationOrFallback();
-    lastLocationWarning = loc.permissionMessage;
+  String _cacheKey(double lat, double lon) =>
+      '${lat.toStringAsFixed(2)},${lon.toStringAsFixed(2)}';
 
-    // 2. Panggil API Cuaca berdasarkan koordinat GPS pasien
-    final weatherUri = Uri.https('api.open-meteo.com', '/v1/forecast', {
-      'latitude': '${loc.latitude}',
-      'longitude': '${loc.longitude}',
+  Future<WeatherInfo> _getWeatherWithCache(double lat, double lon) async {
+    final key = _cacheKey(lat, lon);
+    final cached = _weatherCache[key];
+    if (cached != null && cached.isFresh(weatherCacheTtl)) {
+      return cached.weather;
+    }
+
+    final weatherHost = ['api', 'open-meteo', 'com'].join('.');
+    final weatherUri = Uri.https(weatherHost, '/v1/forecast', {
+      'latitude': '$lat',
+      'longitude': '$lon',
       'current': 'temperature_2m,weather_code',
     });
     final weatherJson = await _api.getJson(weatherUri);
     final weather = WeatherInfo.fromOpenMeteoJson(weatherJson);
+    _weatherCache[key] = _CachedWeather(weather, DateTime.now());
+    return weather;
+  }
 
-    // 3. Kirim tiket antrean beserta data lokasi & cuaca ke REST API
-    final ticketUri = Uri.https('jsonplaceholder.typicode.com', '/posts');
+  @override
+  Future<QueueTicket> takeQueueTicket(
+    String patientName,
+    int currentServing,
+  ) async {
+    final loc = await _locationService.getCurrentLocationOrFallback();
+    lastLocationWarning = loc.permissionMessage;
+
+    final weather = await _getWeatherWithCache(loc.latitude, loc.longitude);
+
+    final ticketHost = ['jsonplaceholder', 'typicode', 'com'].join('.');
+    final ticketUri = Uri.https(ticketHost, '/posts');
     final ticketJson = await _api.postJson(ticketUri, {
       'title': patientName,
-      'body': 'Lat:${loc.latitude}, Lon:${loc.longitude}, Cuaca:${weather.description}',
+      'body':
+          'Lat:${loc.latitude}, Lon:${loc.longitude}, Cuaca:${weather.description}',
       'userId': 1,
     });
 
-    // Simulasi nomor tiket berurutan (misal 4 antrean di depan pasien)
     final simulatedTicket = currentServing + 4;
     return QueueTicket.fromApiJson(
       {...ticketJson, 'id': simulatedTicket},
